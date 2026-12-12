@@ -297,7 +297,6 @@ pub struct SpatialRuntime {
     last_cam_offset: [f64; 3],
     last_cam_yaw: f32,
     last_cam_pitch: f32,
-    cam_target_pos: [f64; 3],
 
     // Mouse parallax smoothing
     pub(crate) raw_cursor: (f32, f32),
@@ -339,7 +338,6 @@ impl Default for SpatialRuntime {
             last_cam_offset: [0.0; 3],
             last_cam_yaw: 0.0,
             last_cam_pitch: 0.0,
-            cam_target_pos: [0.0; 3],
             raw_cursor: (0.0, 0.0),
             last_mapped_cursor: None,
             gui_size: (480.0, 270.0),
@@ -489,7 +487,6 @@ impl SpatialRuntime {
                 let yaw = self.anchored_yaw + self.parallax_yaw;
                 let pitch = (self.anchored_pitch + self.parallax_pitch).clamp(-89.0, 89.0);
                 let pos = self.eye_pos;
-                self.cam_target_pos = self.eye_pos;
                 self.last_cam_pos = pos;
                 self.last_cam_offset = [0.0, 0.0, 0.0];
                 self.last_cam_yaw = yaw;
@@ -541,7 +538,6 @@ impl SpatialRuntime {
             let cam_yaw = rot_lerp(self.start_cam_yaw, target_yaw, eased);
             let cam_pitch = lerp_f32(self.start_cam_pitch, target_pitch, eased);
 
-            self.cam_target_pos = target_pos;
             self.last_cam_pos = cam_pos;
             self.last_cam_offset = [
                 cam_pos[0] - feet[0],
@@ -673,15 +669,17 @@ impl SpatialRuntime {
         let yaw_rad = base_yaw.to_radians();
         let (sy, cy) = yaw_rad.sin_cos();
 
+        // Use the same collision-resolved origin for placement, projection and picking.
+        // A blocked shoulder camera must not move the panel closer to the viewer.
         let (center, plane_yaw_deg, plane_pitch_deg, world_scale) = if is_fp {
             let pr = self.anchored_pitch.to_radians();
             let (sp, cp) = pr.sin_cos();
             let look = [-sy * cp, -sp, cy * cp];
             let dist = self.config.fp_screen_distance;
             let c = [
-                self.cam_target_pos[0] + (look[0] * dist) as f64,
-                self.cam_target_pos[1] + (look[1] * dist) as f64,
-                self.cam_target_pos[2] + (look[2] * dist) as f64,
+                self.last_cam_pos[0] + (look[0] * dist) as f64,
+                self.last_cam_pos[1] + (look[1] * dist) as f64,
+                self.last_cam_pos[2] + (look[2] * dist) as f64,
             ];
             let scale = self.config.fp_screen_scale * fov_scale * lerp_f32(0.55, 1.0, eased);
             // Negate anchored_pitch because the plane faces back toward the camera (yaw + ~180°).
@@ -693,9 +691,9 @@ impl SpatialRuntime {
                 self.config.screen_side_offset
             };
             let c = [
-                self.cam_target_pos[0] + (-sy * self.config.screen_distance + cy * side) as f64,
-                self.cam_target_pos[1] + self.config.screen_height_offset as f64,
-                self.cam_target_pos[2] + (cy * self.config.screen_distance + sy * side) as f64,
+                self.last_cam_pos[0] + (-sy * self.config.screen_distance + cy * side) as f64,
+                self.last_cam_pos[1] + self.config.screen_height_offset as f64,
+                self.last_cam_pos[2] + (cy * self.config.screen_distance + sy * side) as f64,
             ];
             let scale = self.config.screen_scale
                 * (gui_h / 393.0).clamp(0.72, 1.4)
@@ -827,6 +825,53 @@ mod tests {
             .expect("override");
         assert_eq!(pos, vanilla_pos);
         assert_eq!(cam_type, CameraType::FirstPerson);
+    }
+
+    #[test]
+    fn camera_collision_keeps_inventory_and_picking_in_place() {
+        for (width, height) in [(384., 240.), (604., 393.), (480., 270.)] {
+            for yaw in [0., 53., -90., 179.] {
+                for mirrored in [false, true] {
+                    let plane = |clearance: f64| {
+                        let mut rt = SpatialRuntime::default();
+                        rt.config.enabled = true;
+                        rt.config.mirror_third_person = mirrored;
+                        let eye = [42.0, 1058.62, -20.0];
+                        let cursor = (width * 0.5, height * 0.5);
+                        rt.gui_size = (width, height);
+                        rt.raw_cursor = cursor;
+                        rt.record_camera_view(true, eye, 1.62, [yaw, 0.]);
+                        for _ in 0..2 {
+                            rt.compute_camera_pose(
+                                1., eye, yaw, 0., CameraType::FirstPerson, 70., true,
+                                |from, to| std::array::from_fn(|i| from[i] + (to[i] - from[i]) * clearance),
+                            ).unwrap();
+                            let settled = Instant::now() - std::time::Duration::from_secs(2);
+                            rt.transition_start = Some(settled);
+                            rt.open_start = Some(settled);
+                        }
+                        rt.step_hud(true, width, height, cursor);
+                        rt.current_plane.unwrap()
+                    };
+                    let open = plane(1.);
+                    for clearance in [0., 0.1, 0.5] {
+                        let tight = plane(clearance);
+                        assert_ne!(open.cam_pos, tight.cam_pos);
+                        for dx in [-80., 0., 80.] {
+                            for dy in [-75., 0., 75.] {
+                                let (x, y) = (width * 0.5 + dx, height * 0.5 + dy);
+                                let (u, v) = open.project(x, y).unwrap();
+                                let (a, b) = tight.project(x, y).unwrap();
+                                assert!((a-u).abs() < 0.001 && (b-v).abs() < 0.001,
+                                    "clearance={clearance}: ({a},{b}) vs ({u},{v})");
+                                let (gx, gy) = tight.unproject(u, v).unwrap();
+                                assert!((gx-x).abs() < 0.001 && (gy-y).abs() < 0.001);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

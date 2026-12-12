@@ -69,7 +69,9 @@ The local build enables Spatial GUI by default. Camera placement uses level coll
 
 The inventory adapter in `src/entry.rs` provides the panel callbacks for the
 Mac engine. The client calls the drawing and picking callbacks on the same
-projected plane. The renderer types must come from the matching engine SDK.
+projected plane. Its origin in `src/math.rs` follows the camera after collision
+resolution. Compare inventory slot positions in open space and against a wall.
+The renderer types must come from the matching engine SDK.
 
 From the MCR workspace, run `./dev mods spatial_gui`. Check slot targeting in
 first and third person and inventory sizing at both window and full-screen sizes.
