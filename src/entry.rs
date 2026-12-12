@@ -1,3 +1,5 @@
+// The SDK supplies renderer code through the shared game host.
+extern crate horizon_mod_host as _;
 #[path = "lib.rs"]
 mod spatial;
 use mod_api::__private::native::{BuiltMod, NativeMod};
