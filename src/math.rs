@@ -60,7 +60,7 @@ pub struct SpatialConfig {
 impl Default for SpatialConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             view_mode: ViewMode::ThirdPerson,
             mirror_third_person: false,
             remove_backdrop: true,
@@ -81,7 +81,7 @@ impl Default for SpatialConfig {
             screen_height_offset: -0.4,
             screen_yaw_offset: 160.0,
             screen_pitch_offset: 0.0,
-            screen_scale: 3.5,
+            screen_scale: 5.0,
 
             fp_screen_distance: 1.35,
             fp_screen_scale: 2.35,
@@ -300,7 +300,7 @@ pub struct SpatialRuntime {
     cam_target_pos: [f64; 3],
 
     // Mouse parallax smoothing
-    raw_cursor: (f32, f32),
+    pub(crate) raw_cursor: (f32, f32),
     last_mapped_cursor: Option<(f32, f32)>,
     gui_size: (f32, f32),
     parallax_yaw: f32,
@@ -409,7 +409,7 @@ impl SpatialRuntime {
 
     /// Computes camera pose override and target `CameraType` during `Hooks::camera_pose`.
     ///
-    /// When `allow_position_override` is `false` (for example in multiplayer or when block collision
+    /// When `allow_position_override` is `false` (for example when block collision
     /// cannot be verified), the camera position is kept at the player's eye (`FirstPerson`) so the
     /// camera never clips behind blocks after the host's collision check.
     pub fn compute_camera_pose<F>(
@@ -697,10 +697,13 @@ impl SpatialRuntime {
                 self.cam_target_pos[1] + self.config.screen_height_offset as f64,
                 self.cam_target_pos[2] + (cy * self.config.screen_distance + sy * side) as f64,
             ];
-            let scale = self.config.screen_scale * fov_scale * lerp_f32(0.55, 1.0, eased);
+            let scale = self.config.screen_scale
+                * (gui_h / 393.0).clamp(0.72, 1.4)
+                * fov_scale
+                * lerp_f32(0.55, 1.0, eased);
             (
                 c,
-                base_yaw + self.config.screen_yaw_offset,
+                base_yaw + 360.0 - self.config.screen_yaw_offset,
                 self.config.screen_pitch_offset,
                 scale,
             )
@@ -762,8 +765,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_disabled() {
-        assert!(!SpatialConfig::default().enabled);
+    fn default_inventory_is_enabled_at_the_adaptive_scale() {
+        let config = SpatialConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.screen_scale, 5.0);
     }
 
     #[test]
@@ -802,18 +807,12 @@ mod tests {
     }
 
     #[test]
-    fn multiplayer_keeps_camera_position_override_off() {
-        assert!(crate::is_singleplayer_server(true, false));
-        assert!(!crate::is_singleplayer_server(false, true));
-        assert!(!crate::is_singleplayer_server(true, true));
-        assert!(!crate::is_singleplayer_server(false, false));
-
+    fn no_level_keeps_camera_position_override_off() {
         let mut rt = SpatialRuntime::default();
         rt.config.enabled = true;
         rt.config.view_mode = ViewMode::ThirdPerson;
         let vanilla_pos = [10.0, 65.62, -20.0];
         rt.record_camera_view(true, vanilla_pos, 1.62, [0.0, 5.0]);
-        let allow_tp = crate::is_singleplayer_server(false, true);
         let (pos, _, _, cam_type) = rt
             .compute_camera_pose(
                 1.0,
@@ -822,7 +821,7 @@ mod tests {
                 5.0,
                 CameraType::FirstPerson,
                 70.0,
-                allow_tp,
+                false,
                 |_from, to| to,
             )
             .expect("override");

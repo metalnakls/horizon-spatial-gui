@@ -120,7 +120,7 @@ fn sync_all_settings(host: &dyn ClientHost, cfg: &mut SpatialConfig) {
 impl Hooks for SpatialGuiMod {
     fn register(&self, registrar: &mut dyn Registrar, _cx: &RegistrationContext) {
         let _ = registrar.register_setting(
-            SettingSpec::toggle("enabled", "spatial_gui.setting.enabled", false)
+            SettingSpec::toggle("enabled", "spatial_gui.setting.enabled", SpatialConfig::default().enabled)
                 .tooltip("spatial_gui.setting.enabled.tooltip"),
         );
         let _ = registrar.register_setting(
@@ -235,7 +235,7 @@ impl Hooks for SpatialGuiMod {
                 0.5,
                 8.0,
                 0.05,
-                3.5,
+                f64::from(SpatialConfig::default().screen_scale),
             )
             .tooltip("spatial_gui.setting.screen_scale.tooltip"),
         );
@@ -350,7 +350,7 @@ impl Hooks for SpatialGuiMod {
         let fov = host.camera().map(|c| c.fov_degrees).unwrap_or(70.0);
         let cur_type = host.camera_type();
         let level = host.local_player().and_then(|p| p.level(host));
-        let allow_tp = level.is_some() && is_singleplayer_session(host);
+        let allow_tp = level.is_some();
         let override_res = match runtime().lock() {
             Ok(mut rt) => rt.compute_camera_pose(
                 event.partial,
@@ -402,7 +402,7 @@ impl Hooks for SpatialGuiMod {
     }
 }
 
-/// Called from `Game::hud_into` (`HEAD` mixin) to build the world plane and re-project `game.cursor`.
+/// Begin the inventory panel and re-project its physical cursor.
 pub fn on_hud_head(
     is_container_screen: bool,
     gui_w: f32,
@@ -440,15 +440,4 @@ pub fn active_plane() -> Option<(math::WorldPlane, f32, f32, bool, bool)> {
             rt.config.drop_shadow,
         )
     })
-}
-
-/// Returns `true` only for a local integrated singleplayer world (no remote server address).
-pub(crate) fn is_singleplayer_server(integrated_local: bool, has_address: bool) -> bool {
-    integrated_local && !has_address
-}
-
-fn is_singleplayer_session(host: &dyn ClientHost) -> bool {
-    host.client_session()
-        .client_server()
-        .is_some_and(|s| is_singleplayer_server(s.integrated_local, s.address.is_some()))
 }
