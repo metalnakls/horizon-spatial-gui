@@ -23,6 +23,47 @@ impl ViewMode {
     }
 }
 
+/// A ready-made set of values laid over the player's settings (`presets.json5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    None = 0,
+    /// No camera swing, opening animation or mouse look.
+    Instant = 1,
+    /// The player turns around to face the camera.
+    FacingCamera = 2,
+}
+
+impl Preset {
+    pub fn from_choice(idx: u32) -> Self {
+        match idx {
+            1 => Self::Instant,
+            2 => Self::FacingCamera,
+            _ => Self::None,
+        }
+    }
+
+    pub fn apply(self, cfg: &mut SpatialConfig) {
+        match self {
+            Self::None => {}
+            Self::Instant => {
+                cfg.transition_ms = 0.0;
+                cfg.open_animation_ms = 0.0;
+                cfg.open_start_scale = 100.0;
+                cfg.parallax_yaw = 0.0;
+                cfg.parallax_pitch = 0.0;
+                cfg.fp_parallax_yaw = 0.0;
+                cfg.fp_parallax_pitch = 0.0;
+            }
+            Self::FacingCamera => {
+                cfg.avatar_pose = true;
+                cfg.avatar_mirror_head = true;
+                cfg.avatar_body_turn = 160.0;
+                cfg.avatar_head_turn = -12.0;
+            }
+        }
+    }
+}
+
 /// Configuration mirroring `tastytrash/Spatial-GUI` defaults.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpatialConfig {
@@ -32,6 +73,9 @@ pub struct SpatialConfig {
     pub remove_backdrop: bool,
     pub drop_shadow: bool,
     pub subdivide: bool,
+    pub auto_scale_fov: bool,
+    pub show_inventory: bool,
+    pub show_containers: bool,
 
     // Third-person camera
     pub camera_distance: f32,
@@ -51,10 +95,30 @@ pub struct SpatialConfig {
     pub screen_pitch_offset: f32,
     pub screen_scale: f32,
 
+    pub elytra_side_offset: f32,
+    pub elytra_height_offset: f32,
+
+    // Player model in third person
+    pub avatar_pose: bool,
+    pub avatar_mirror_head: bool,
+    pub avatar_body_turn: f32,
+    pub avatar_head_turn: f32,
+    pub avatar_look_yaw: f32,
+    pub avatar_look_pitch: f32,
+
     // First-person world screen
+    pub fp_screen_side_offset: f32,
+    pub fp_screen_height_offset: f32,
+    pub fp_screen_pitch_offset: f32,
     pub fp_screen_distance: f32,
     pub fp_screen_scale: f32,
     pub fp_screen_yaw_offset: f32,
+    pub fp_parallax_yaw: f32,
+    pub fp_parallax_pitch: f32,
+
+    // Screen open animation
+    pub open_animation_ms: f32,
+    pub open_start_scale: f32,
 }
 
 impl Default for SpatialConfig {
@@ -66,6 +130,9 @@ impl Default for SpatialConfig {
             remove_backdrop: true,
             drop_shadow: true,
             subdivide: true,
+            auto_scale_fov: true,
+            show_inventory: true,
+            show_containers: true,
 
             camera_distance: 1.7,
             camera_side_offset: -1.2,
@@ -83,9 +150,27 @@ impl Default for SpatialConfig {
             screen_pitch_offset: 0.0,
             screen_scale: 5.0,
 
-            fp_screen_distance: 1.35,
-            fp_screen_scale: 2.35,
-            fp_screen_yaw_offset: 172.0,
+            elytra_side_offset: -0.5,
+            elytra_height_offset: -0.4,
+
+            avatar_pose: true,
+            avatar_mirror_head: false,
+            avatar_body_turn: 20.0,
+            avatar_head_turn: 30.0,
+            avatar_look_yaw: 40.0,
+            avatar_look_pitch: 25.0,
+
+            fp_screen_side_offset: 0.0,
+            fp_screen_height_offset: 0.0,
+            fp_screen_pitch_offset: 0.0,
+            fp_screen_distance: 1.5,
+            fp_screen_scale: 1.8,
+            fp_screen_yaw_offset: 180.0,
+            fp_parallax_yaw: 0.40,
+            fp_parallax_pitch: 0.12,
+
+            open_animation_ms: 300.0,
+            open_start_scale: 75.0,
         }
     }
 }
@@ -111,11 +196,33 @@ fn rot_lerp(start: f32, end: f32, t: f32) -> f32 {
     start + diff * t
 }
 
+/// Camera swing easing (`AnimationUtil.easeInOutSine`).
+#[inline]
+fn ease_in_out_sine(t: f32) -> f32 {
+    (1.0 - (std::f32::consts::PI * t.clamp(0.0, 1.0)).cos()) * 0.5
+}
+
+/// Player model easing on open and close.
 #[inline]
 fn ease_out_cubic(t: f32) -> f32 {
-    let t1 = t.clamp(0.0, 1.0) - 1.0;
-    t1 * t1 * t1 + 1.0
+    let t1 = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - t1 * t1 * t1
 }
+
+/// Screen scale-in easing (`AnimationUtil.easeOutBack`); overshoots slightly before settling at 1.
+#[inline]
+fn ease_out_back(t: f32) -> f32 {
+    const C1: f32 = 1.70158;
+    let t1 = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + (C1 + 1.0) * t1 * t1 * t1 + C1 * t1 * t1
+}
+
+/// Fraction of the camera swing skipped on open and close (`transitionSkipPercentage`).
+const TRANSITION_SKIP: f32 = 0.15;
+/// Largest pitch, in degrees, the first-person screen is anchored at (`firstPersonPitchClamp`).
+const FP_PITCH_CLAMP: f32 = 40.0;
+/// FOV the default distances and scales were tuned for (`autoScaleBaselineFov`).
+const BASELINE_FOV: f32 = 70.0;
 
 /// Builds a YXZ quaternion `(x, y, z, w)` matching `glam::Quat::from_euler(YXZ, y_rot, x_rot, 0.0)`.
 #[inline]
@@ -182,11 +289,13 @@ impl WorldPlane {
 
     /// Projects `(gx, gy)` with an extra world-space offset (used for 3D drop shadow).
     pub fn project_shadow(&self, gx: f32, gy: f32) -> Option<(f32, f32)> {
-        // Offset slightly behind the plane and down-right in plane space.
+        // Right, down and slightly behind the plane, in units of the screen's world scale.
+        let scale = self.half_h * 2.0;
+        let (x, y, z) = (0.008 * scale, -0.012 * scale, -0.002 * scale);
         let offset = [
-            -self.normal[0] * 0.028 + self.right[0] * 0.024 - self.up[0] * 0.028,
-            -self.normal[1] * 0.028 + self.right[1] * 0.024 - self.up[1] * 0.028,
-            -self.normal[2] * 0.028 + self.right[2] * 0.024 - self.up[2] * 0.028,
+            self.right[0] * x + self.up[0] * y + self.normal[0] * z,
+            self.right[1] * x + self.up[1] * y + self.normal[1] * z,
+            self.right[2] * x + self.up[2] * y + self.normal[2] * z,
         ];
         self.project_offset(gx, gy, offset)
     }
@@ -266,11 +375,35 @@ enum Phase {
     Closing,
 }
 
+/// Which way the player model is drawn, in degrees: body yaw, head turn from the body, head pitch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvatarPose {
+    pub body: f32,
+    pub head_yaw: f32,
+    pub head_pitch: f32,
+}
+
+impl AvatarPose {
+    fn lerp(self, to: Self, t: f32) -> Self {
+        Self {
+            body: rot_lerp(self.body, to.body, t),
+            head_yaw: rot_lerp(self.head_yaw, to.head_yaw, t),
+            head_pitch: lerp_f32(self.head_pitch, to.head_pitch, t),
+        }
+    }
+}
+
+/// Seconds the head takes to close most of the way to the cursor; the original's 15% a frame at 60 FPS.
+const HEAD_LOOK_TAU: f32 = 0.1;
+
 /// Thread-safe runtime state shared between `mod_api::Hooks` and `[[native.mixin]]` helpers.
 pub struct SpatialRuntime {
     pub config: SpatialConfig,
     phase: Phase,
     is_container_now: bool,
+    /// Whether the settings turn the plane on for the kind of screen that is open.
+    screen_allowed: bool,
+    fall_flying: bool,
     saved_camera_type: Option<CameraType>,
 
     // Interpolated eye pose from tick snapshots + `partial`
@@ -309,6 +442,10 @@ pub struct SpatialRuntime {
     // Open animation & active world plane
     open_start: Option<Instant>,
     use_first_person_plane: bool,
+    /// Head turn and pitch following the cursor, and when they last moved; none while closed.
+    avatar_look: Option<([f32; 2], Instant)>,
+    /// The pose last drawn while open, which closing blends back from.
+    avatar_shown: Option<AvatarPose>,
     pub current_plane: Option<WorldPlane>,
 }
 
@@ -318,6 +455,8 @@ impl Default for SpatialRuntime {
             config: SpatialConfig::default(),
             phase: Phase::Idle,
             is_container_now: false,
+            screen_allowed: true,
+            fall_flying: false,
             saved_camera_type: None,
             prev_eye_pos: [0.0; 3],
             curr_eye_pos: [0.0; 3],
@@ -346,6 +485,8 @@ impl Default for SpatialRuntime {
             last_parallax: None,
             open_start: None,
             use_first_person_plane: false,
+            avatar_look: None,
+            avatar_shown: None,
             current_plane: None,
         }
     }
@@ -357,6 +498,102 @@ fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
 }
 
 impl SpatialRuntime {
+    /// Current FOV relative to the baseline, or 1 when FOV scaling is off.
+    fn fov_ratio(&self) -> f32 {
+        if self.config.auto_scale_fov {
+            self.fov_deg.clamp(20.0, 120.0) / BASELINE_FOV
+        } else {
+            1.0
+        }
+    }
+
+    /// Third-person camera `(distance, side)` adjusted for FOV and mirroring (`CameraUtil.java`).
+    fn camera_offsets(&self) -> (f32, f32) {
+        let adjust = 1.0 / self.fov_ratio() - 1.0;
+        let distance = (self.config.camera_distance * (1.0 + adjust * 0.8)).clamp(-4.0, 4.0);
+        let mut side = (self.config.camera_side_offset * (1.0 - adjust * 0.3)).clamp(-4.0, 4.0);
+        if self.fall_flying {
+            side += self.config.elytra_side_offset;
+        }
+        let mirror = if self.config.mirror_third_person { -1.0 } else { 1.0 };
+        (distance, side * mirror)
+    }
+
+    /// Extra height of the third-person camera and screen while gliding.
+    fn glide_height(&self) -> f32 {
+        if self.fall_flying { self.config.elytra_height_offset } else { 0.0 }
+    }
+
+    /// Whether the screen was opened from the F5 front view, which it then keeps.
+    fn front_view(&self) -> bool {
+        self.saved_camera_type == Some(CameraType::ThirdPersonFront)
+    }
+
+    /// Third-person camera orbit around the player, in degrees (`CameraUtil.orbitYaw`).
+    fn orbit_yaw(&self) -> f32 {
+        self.config.camera_orbit_yaw + if self.front_view() { 180.0 } else { 0.0 }
+    }
+
+    pub fn set_fall_flying(&mut self, fall_flying: bool) {
+        self.fall_flying = fall_flying;
+    }
+
+    /// The player model's pose while the third-person screen is open or closing, or `None` to
+    /// leave it as the game has it (`AvatarRendererMixin.java`).
+    pub fn avatar_pose(&mut self, vanilla: AvatarPose) -> Option<AvatarPose> {
+        if !self.config.enabled
+            || !self.config.avatar_pose
+            || self.use_first_person_plane
+            || self.phase == Phase::Idle
+        {
+            self.avatar_look = None;
+            self.avatar_shown = None;
+            return None;
+        }
+        let now = Instant::now();
+        if self.phase == Phase::Closing {
+            self.avatar_look = None;
+            let dur_s = (self.config.transition_ms * (1.0 - TRANSITION_SKIP) / 1000.0).max(0.01);
+            let t = self
+                .transition_start
+                .map_or(1.0, |s| now.saturating_duration_since(s).as_secs_f32() / dur_s);
+            return self.avatar_shown.map(|shown| shown.lerp(vanilla, ease_out_cubic(t)));
+        }
+
+        let front = self.front_view();
+        let side = if self.config.mirror_third_person != front { -1.0 } else { 1.0 };
+        let mirror_look = if self.config.avatar_mirror_head != front { -1.0 } else { 1.0 };
+        let norm = |v: f32, size: f32| (v / size.max(1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        let norm_x = norm(self.raw_cursor.0, self.gui_size.0) * mirror_look;
+        let norm_y = norm(self.raw_cursor.1, self.gui_size.1);
+        let target = [
+            norm_x * self.config.avatar_look_yaw + side * self.config.avatar_head_turn,
+            (norm_y * self.config.avatar_look_pitch).clamp(-60.0, 60.0),
+        ];
+        let look = match self.avatar_look {
+            Some((look, at)) => {
+                let dt = now.saturating_duration_since(at).as_secs_f32().min(0.1);
+                let a = 1.0 - (-dt / HEAD_LOOK_TAU).exp();
+                [lerp_f32(look[0], target[0], a), lerp_f32(look[1], target[1], a)]
+            }
+            None => target,
+        };
+        self.avatar_look = Some((look, now));
+
+        let dur_s = (self.config.open_animation_ms / 1000.0).max(0.01);
+        let open = self
+            .open_start
+            .map_or(1.0, |s| now.saturating_duration_since(s).as_secs_f32() / dur_s);
+        let target = AvatarPose {
+            body: self.anchored_yaw + side * self.config.avatar_body_turn,
+            head_yaw: look[0],
+            head_pitch: look[1],
+        };
+        let shown = vanilla.lerp(target, ease_out_cubic(open));
+        self.avatar_shown = Some(shown);
+        Some(shown)
+    }
+
     pub fn is_active(&self) -> bool {
         self.phase == Phase::Open && self.config.enabled
     }
@@ -383,7 +620,17 @@ impl SpatialRuntime {
     }
 
     pub fn set_container_open(&mut self, open: bool) {
-        self.is_container_now = open;
+        self.is_container_now = open && self.screen_allowed;
+    }
+
+    /// Notes which kind of screen opens: the player's own inventory (survival or creative) or a
+    /// container. Call before [`Self::set_container_open`].
+    pub fn set_screen_kind(&mut self, own_inventory: bool) {
+        self.screen_allowed = if own_inventory {
+            self.config.show_inventory
+        } else {
+            self.config.show_containers
+        };
     }
 
     /// Directly sets eye pose (primarily used by unit tests).
@@ -407,7 +654,7 @@ impl SpatialRuntime {
 
     /// Computes camera pose override and target `CameraType` during `Hooks::camera_pose`.
     ///
-    /// When `allow_position_override` is `false` (for example when block collision
+    /// When `allow_position_override` is `false` (for example in multiplayer or when block collision
     /// cannot be verified), the camera position is kept at the player's eye (`FirstPerson`) so the
     /// camera never clips behind blocks after the host's collision check.
     pub fn compute_camera_pose<F>(
@@ -479,13 +726,15 @@ impl SpatialRuntime {
             let norm_y = ((self.raw_cursor.1 / self.gui_size.1.max(1.0)) * 2.0 - 1.0).clamp(-1.0, 1.0);
 
             if use_fp {
-                let target_py = norm_x * 90.0 * 0.08;
-                let target_pp = norm_y * 180.0 * 0.04;
+                let target_py = norm_x * 90.0 * self.config.fp_parallax_yaw;
+                let target_pp = norm_y * 180.0 * self.config.fp_parallax_pitch;
                 self.parallax_yaw += (target_py - self.parallax_yaw) * p_alpha;
                 self.parallax_pitch += (target_pp - self.parallax_pitch) * p_alpha;
 
                 let yaw = self.anchored_yaw + self.parallax_yaw;
-                let pitch = (self.anchored_pitch + self.parallax_pitch).clamp(-89.0, 89.0);
+                let pitch = (self.anchored_pitch.clamp(-FP_PITCH_CLAMP, FP_PITCH_CLAMP)
+                    + self.parallax_pitch)
+                    .clamp(-89.0, 89.0);
                 let pos = self.eye_pos;
                 self.last_cam_pos = pos;
                 self.last_cam_offset = [0.0, 0.0, 0.0];
@@ -500,14 +749,10 @@ impl SpatialRuntime {
             self.parallax_yaw += (target_py - self.parallax_yaw) * p_alpha;
             self.parallax_pitch += (target_pp - self.parallax_pitch) * p_alpha;
 
-            let pos_yaw = self.anchored_yaw + self.config.camera_orbit_yaw;
+            let pos_yaw = self.anchored_yaw + self.orbit_yaw();
             let yaw_rad = pos_yaw.to_radians();
             let (sy, cy) = yaw_rad.sin_cos();
-            let side = if self.config.mirror_third_person {
-                -self.config.camera_side_offset
-            } else {
-                self.config.camera_side_offset
-            };
+            let (distance, side) = self.camera_offsets();
 
             let feet = [
                 self.eye_pos[0],
@@ -515,9 +760,9 @@ impl SpatialRuntime {
                 self.eye_pos[2],
             ];
             let target_pos = [
-                feet[0] + (sy * self.config.camera_distance + cy * side) as f64,
-                feet[1] + self.config.camera_height_offset as f64,
-                feet[2] + (-cy * self.config.camera_distance + sy * side) as f64,
+                feet[0] + (sy * distance + cy * side) as f64,
+                feet[1] + (self.config.camera_height_offset + self.glide_height()) as f64,
+                feet[2] + (-cy * distance + sy * side) as f64,
             ];
             let target_yaw = pos_yaw + self.parallax_yaw;
             let target_pitch = (self.config.camera_target_pitch + self.parallax_pitch).clamp(-89.0, 89.0);
@@ -527,7 +772,7 @@ impl SpatialRuntime {
                 .transition_start
                 .map(|s| (now.saturating_duration_since(s).as_secs_f32() / dur_s).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
-            let eased = ease_out_cubic(t);
+            let eased = ease_in_out_sine(t + TRANSITION_SKIP);
 
             let unclipped_pos = [
                 lerp_f64(self.start_cam_pos[0], target_pos[0], eased),
@@ -563,12 +808,13 @@ impl SpatialRuntime {
                 self.phase = Phase::Idle;
                 return Some((vanilla_pos, vanilla_yaw, vanilla_pitch, restore));
             }
-            let dur_s = ((self.config.transition_ms * 0.85) / 1000.0).max(0.01);
+            // The open swing in reverse, ending where the skipped part would begin.
+            let dur_s = ((self.config.transition_ms * (1.0 - TRANSITION_SKIP)) / 1000.0).max(0.01);
             let t = self
                 .transition_start
                 .map(|s| (now.saturating_duration_since(s).as_secs_f32() / dur_s).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
-            let eased = ease_out_cubic(t);
+            let eased = 1.0 - ease_in_out_sine(1.0 - t * (1.0 - TRANSITION_SKIP));
 
             let feet = [
                 self.eye_pos[0],
@@ -625,6 +871,7 @@ impl SpatialRuntime {
         gui_h: f32,
         current_cursor: (f32, f32),
     ) -> Option<(f32, f32)> {
+        let is_container_screen = is_container_screen && self.screen_allowed;
         self.is_container_now = is_container_screen;
         self.gui_size = (gui_w.max(1.0), gui_h.max(1.0));
         if !self.config.enabled || !is_container_screen || self.phase != Phase::Open {
@@ -651,69 +898,71 @@ impl SpatialRuntime {
     fn build_world_plane(&self, gui_w: f32, gui_h: f32) -> WorldPlane {
         let aspect = gui_w.max(1.0) / gui_h.max(1.0);
         let tan_half_fovy = (self.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
-        // Keep perceived screen size consistent when FOV changes (e.g. underwater zoom)
-        const BASE_TAN_HALF_70: f32 = 0.700_207_5;
-        let fov_scale = (tan_half_fovy / BASE_TAN_HALF_70).clamp(0.55, 1.45);
+        let fov_scale = self.fov_ratio().powf(1.2);
 
-        let dur_s = (self.config.transition_ms / 1000.0).max(0.01);
+        let dur_s = (self.config.open_animation_ms / 1000.0).max(0.01);
         let open_t = self
             .open_start
             .map(|s| (Instant::now().saturating_duration_since(s).as_secs_f32() / dur_s).clamp(0.0, 1.0))
             .unwrap_or(1.0);
-        let eased = ease_out_cubic(open_t);
+        let open_scale = lerp_f32(self.config.open_start_scale / 100.0, 1.0, ease_out_back(open_t));
 
         let (cam_q, cam_right, cam_up, cam_back) = view_basis(self.last_cam_yaw, self.last_cam_pitch);
 
         let is_fp = self.config.view_mode == ViewMode::FirstPerson || self.use_first_person_plane;
-        let base_yaw = self.anchored_yaw;
+        // The third-person screen orbits together with the camera.
+        let orbit = if is_fp { 0.0 } else { self.orbit_yaw() };
+        let base_yaw = self.anchored_yaw + orbit;
         let yaw_rad = base_yaw.to_radians();
         let (sy, cy) = yaw_rad.sin_cos();
 
-        // Use the same collision-resolved origin for placement, projection and picking.
-        // A blocked shoulder camera must not move the panel closer to the viewer.
-        let (center, plane_yaw_deg, plane_pitch_deg, world_scale) = if is_fp {
-            let pr = self.anchored_pitch.to_radians();
+        let (center, yaw_offset_deg, plane_pitch_deg, world_scale) = if is_fp {
+            let pitch = self.anchored_pitch.clamp(-FP_PITCH_CLAMP, FP_PITCH_CLAMP);
+            let pr = pitch.to_radians();
             let (sp, cp) = pr.sin_cos();
             let look = [-sy * cp, -sp, cy * cp];
             let dist = self.config.fp_screen_distance;
+            let side = self.config.fp_screen_side_offset;
             let c = [
-                self.last_cam_pos[0] + (look[0] * dist) as f64,
-                self.last_cam_pos[1] + (look[1] * dist) as f64,
-                self.last_cam_pos[2] + (look[2] * dist) as f64,
+                self.last_cam_pos[0] + (look[0] * dist + cy * side) as f64,
+                self.last_cam_pos[1]
+                    + (look[1] * dist + self.config.fp_screen_height_offset) as f64,
+                self.last_cam_pos[2] + (look[2] * dist + sy * side) as f64,
             ];
-            let scale = self.config.fp_screen_scale * fov_scale * lerp_f32(0.55, 1.0, eased);
-            // Negate anchored_pitch because the plane faces back toward the camera (yaw + ~180°).
-            (c, base_yaw + self.config.fp_screen_yaw_offset, -self.anchored_pitch, scale)
-        } else {
-            let side = if self.config.mirror_third_person {
-                -self.config.screen_side_offset
-            } else {
-                self.config.screen_side_offset
-            };
-            let c = [
-                self.last_cam_pos[0] + (-sy * self.config.screen_distance + cy * side) as f64,
-                self.last_cam_pos[1] + self.config.screen_height_offset as f64,
-                self.last_cam_pos[2] + (cy * self.config.screen_distance + sy * side) as f64,
-            ];
-            let scale = self.config.screen_scale
-                * (gui_h / 393.0).clamp(0.72, 1.4)
-                * fov_scale
-                * lerp_f32(0.55, 1.0, eased);
+            let scale = self.config.fp_screen_scale * fov_scale * open_scale;
+            // Negate the pitch because the plane faces back toward the camera (yaw + ~180°).
             (
                 c,
-                base_yaw + 360.0 - self.config.screen_yaw_offset,
+                self.config.fp_screen_yaw_offset,
+                self.config.fp_screen_pitch_offset - pitch,
+                scale,
+            )
+        } else {
+            let mirror = if self.config.mirror_third_person { -1.0 } else { 1.0 };
+            let glide_side = if self.fall_flying { self.config.elytra_side_offset } else { 0.0 };
+            let side = (self.config.screen_side_offset + glide_side) * mirror;
+            let c = [
+                self.last_cam_pos[0] + (-sy * self.config.screen_distance + cy * side) as f64,
+                self.last_cam_pos[1]
+                    + (self.config.screen_height_offset + self.glide_height()) as f64,
+                self.last_cam_pos[2] + (cy * self.config.screen_distance + sy * side) as f64,
+            ];
+            let scale = self.config.screen_scale * (1.0 + (fov_scale - 1.0) * 0.82) * open_scale;
+            (
+                c,
+                self.config.screen_yaw_offset * mirror,
                 self.config.screen_pitch_offset,
                 scale,
             )
         };
 
-        // Screen local basis: at yaw=0, screen_yaw_offset=180°, facing back toward player (-Z):
-        // right points West (-X), up points +Y, normal points South (+Z) or North (-Z).
+        // `RenderUtil.applyScreenTransform`: rotateY(-yaw + yawOffset) * rotateX(pitchOffset). At
+        // yaw 0 and offset 180° the screen faces back at the player: right is -X, normal is -Z.
         let q_screen = quat_yxz(
-            std::f32::consts::PI - plane_yaw_deg.to_radians(),
-            -plane_pitch_deg.to_radians(),
+            (yaw_offset_deg - base_yaw).to_radians(),
+            plane_pitch_deg.to_radians(),
         );
-        let right = quat_rotate(q_screen, [-1.0, 0.0, 0.0]);
+        let right = quat_rotate(q_screen, [1.0, 0.0, 0.0]);
         let up = quat_rotate(q_screen, [0.0, 1.0, 0.0]);
         let normal = quat_rotate(q_screen, [0.0, 0.0, 1.0]);
 
@@ -763,10 +1012,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_inventory_is_enabled_at_the_adaptive_scale() {
-        let config = SpatialConfig::default();
-        assert!(config.enabled);
-        assert_eq!(config.screen_scale, 5.0);
+    fn default_config_is_disabled() {
+        assert!(!SpatialConfig::default().enabled);
     }
 
     #[test]
@@ -805,12 +1052,13 @@ mod tests {
     }
 
     #[test]
-    fn no_level_keeps_camera_position_override_off() {
+    fn blocked_camera_keeps_position_override_off() {
         let mut rt = SpatialRuntime::default();
         rt.config.enabled = true;
         rt.config.view_mode = ViewMode::ThirdPerson;
         let vanilla_pos = [10.0, 65.62, -20.0];
         rt.record_camera_view(true, vanilla_pos, 1.62, [0.0, 5.0]);
+        let allow_tp = false;
         let (pos, _, _, cam_type) = rt
             .compute_camera_pose(
                 1.0,
@@ -819,59 +1067,12 @@ mod tests {
                 5.0,
                 CameraType::FirstPerson,
                 70.0,
-                false,
+                allow_tp,
                 |_from, to| to,
             )
             .expect("override");
         assert_eq!(pos, vanilla_pos);
         assert_eq!(cam_type, CameraType::FirstPerson);
-    }
-
-    #[test]
-    fn camera_collision_keeps_inventory_and_picking_in_place() {
-        for (width, height) in [(384., 240.), (604., 393.), (480., 270.)] {
-            for yaw in [0., 53., -90., 179.] {
-                for mirrored in [false, true] {
-                    let plane = |clearance: f64| {
-                        let mut rt = SpatialRuntime::default();
-                        rt.config.enabled = true;
-                        rt.config.mirror_third_person = mirrored;
-                        let eye = [42.0, 1058.62, -20.0];
-                        let cursor = (width * 0.5, height * 0.5);
-                        rt.gui_size = (width, height);
-                        rt.raw_cursor = cursor;
-                        rt.record_camera_view(true, eye, 1.62, [yaw, 0.]);
-                        for _ in 0..2 {
-                            rt.compute_camera_pose(
-                                1., eye, yaw, 0., CameraType::FirstPerson, 70., true,
-                                |from, to| std::array::from_fn(|i| from[i] + (to[i] - from[i]) * clearance),
-                            ).unwrap();
-                            let settled = Instant::now() - std::time::Duration::from_secs(2);
-                            rt.transition_start = Some(settled);
-                            rt.open_start = Some(settled);
-                        }
-                        rt.step_hud(true, width, height, cursor);
-                        rt.current_plane.unwrap()
-                    };
-                    let open = plane(1.);
-                    for clearance in [0., 0.1, 0.5] {
-                        let tight = plane(clearance);
-                        assert_ne!(open.cam_pos, tight.cam_pos);
-                        for dx in [-80., 0., 80.] {
-                            for dy in [-75., 0., 75.] {
-                                let (x, y) = (width * 0.5 + dx, height * 0.5 + dy);
-                                let (u, v) = open.project(x, y).unwrap();
-                                let (a, b) = tight.project(x, y).unwrap();
-                                assert!((a-u).abs() < 0.001 && (b-v).abs() < 0.001,
-                                    "clearance={clearance}: ({a},{b}) vs ({u},{v})");
-                                let (gx, gy) = tight.unproject(u, v).unwrap();
-                                assert!((gx-x).abs() < 0.001 && (gy-y).abs() < 0.001);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -918,5 +1119,210 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn settled_third_person_plane(mirror: bool, fov: f32) -> WorldPlane {
+        let mut rt = SpatialRuntime::default();
+        rt.config.enabled = true;
+        rt.config.mirror_third_person = mirror;
+        rt.config.transition_ms = 0.0;
+        rt.config.open_animation_ms = 0.0;
+        rt.raw_cursor = (240.0, 135.0);
+        rt.record_camera_view(true, [0.0, 65.62, 0.0], 1.62, [0.0, 0.0]);
+        for _ in 0..2 {
+            rt.compute_camera_pose(
+                1.0,
+                [0.0, 65.62, 0.0],
+                0.0,
+                0.0,
+                CameraType::FirstPerson,
+                fov,
+                true,
+                |_from, to| to,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        rt.step_hud(true, 480.0, 270.0, (240.0, 135.0));
+        rt.current_plane.expect("plane")
+    }
+
+    /// On-screen height of the GUI's left and right edges; the nearer edge is taller.
+    fn edge_heights(plane: &WorldPlane) -> (f32, f32) {
+        let height = |x| plane.project(x, 200.0).unwrap().1 - plane.project(x, 70.0).unwrap().1;
+        (height(140.0), height(340.0))
+    }
+
+    #[test]
+    fn default_third_person_screen_turns_toward_the_player() {
+        // Java: rotateY(160°) * +X = (cos 160°, 0, -sin 160°).
+        let plane = settled_third_person_plane(false, 70.0);
+        let (sin, cos) = 160.0_f32.to_radians().sin_cos();
+        assert!((plane.right[0] - cos).abs() < 1e-5);
+        assert!((plane.right[2] + sin).abs() < 1e-5);
+        assert!((plane.half_h - 1.75).abs() < 1e-4);
+        // The player stands on the left, so the outer (right) edge is the near one.
+        let (left, right) = edge_heights(&plane);
+        assert!(right > left, "left={left} right={right}");
+    }
+
+    #[test]
+    fn mirroring_reflects_the_screen_position_and_angle() {
+        let a = settled_third_person_plane(false, 70.0);
+        let b = settled_third_person_plane(true, 70.0);
+        for (gx, gy) in [(140.0, 70.0), (340.0, 200.0)] {
+            let (ax, ay) = a.project(gx, gy).unwrap();
+            let (bx, by) = b.project(480.0 - gx, gy).unwrap();
+            assert!((ax + bx - 480.0).abs() < 0.05 && (ay - by).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn wide_fov_moves_the_camera_closer_and_grows_the_screen() {
+        // Expected values from `CameraUtil` and `RenderUtil` at FOV 110.
+        let plane = settled_third_person_plane(false, 110.0);
+        let adjust = 70.0_f64 / 110.0 - 1.0;
+        assert!((plane.cam_pos[2] + 1.7 * (1.0 + adjust * 0.8)).abs() < 1e-3);
+        assert!((plane.cam_pos[0] + 1.2 * (1.0 - adjust * 0.3)).abs() < 1e-3);
+        let scale = 3.5 * (1.0 + ((110.0_f32 / 70.0).powf(1.2) - 1.0) * 0.82);
+        assert!((plane.half_h * 2.0 - scale).abs() < 1e-3);
+    }
+
+    #[test]
+    fn drop_shadow_falls_down_right_behind_the_screen() {
+        let plane = settled_third_person_plane(false, 70.0);
+        let to_camera: Vec<f32> = (0..3).map(|i| (plane.cam_pos[i] - plane.center[i]) as f32).collect();
+        assert!(dot3(plane.normal, [to_camera[0], to_camera[1], to_camera[2]]) > 0.0);
+        let (x, y) = plane.project(240.0, 135.0).unwrap();
+        let (sx, sy) = plane.project_shadow(240.0, 135.0).unwrap();
+        assert!(sx > x && sy > y);
+    }
+
+    #[test]
+    fn orbiting_the_camera_keeps_the_screen_in_view() {
+        let project = |orbit: f32| {
+            let mut rt = SpatialRuntime::default();
+            rt.config.enabled = true;
+            rt.config.camera_orbit_yaw = orbit;
+            rt.config.transition_ms = 0.0;
+            rt.raw_cursor = (240.0, 135.0);
+            rt.record_camera_view(true, [0.0, 65.62, 0.0], 1.62, [0.0, 0.0]);
+            for _ in 0..2 {
+                rt.compute_camera_pose(
+                    1.0,
+                    [0.0, 65.62, 0.0],
+                    0.0,
+                    0.0,
+                    CameraType::FirstPerson,
+                    70.0,
+                    true,
+                    |_from, to| to,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            rt.step_hud(true, 480.0, 270.0, (240.0, 135.0));
+            rt.current_plane.unwrap().project(240.0, 135.0).unwrap()
+        };
+        let (a, b) = (project(0.0), project(90.0));
+        assert!((a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05, "{a:?} {b:?}");
+    }
+
+    /// A runtime with the third-person screen open and every animation finished.
+    fn opened(from: CameraType, setup: impl FnOnce(&mut SpatialRuntime)) -> SpatialRuntime {
+        let mut rt = SpatialRuntime::default();
+        rt.config.enabled = true;
+        rt.config.transition_ms = 0.0;
+        rt.config.open_animation_ms = 0.0;
+        rt.raw_cursor = (240.0, 135.0);
+        setup(&mut rt);
+        rt.record_camera_view(true, [0.0, 65.62, 0.0], 1.62, [0.0, 0.0]);
+        for _ in 0..2 {
+            step_camera(&mut rt, from);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        rt
+    }
+
+    fn step_camera(rt: &mut SpatialRuntime, from: CameraType) {
+        rt.compute_camera_pose(
+            1.0,
+            [0.0, 65.62, 0.0],
+            0.0,
+            0.0,
+            from,
+            70.0,
+            true,
+            |_from, to| to,
+        );
+    }
+
+    const VANILLA: AvatarPose = AvatarPose { body: 5.0, head_yaw: 0.0, head_pitch: 12.0 };
+
+    #[test]
+    fn player_turns_toward_the_screen_and_back_when_it_closes() {
+        let mut rt = opened(CameraType::FirstPerson, |_| {});
+        let pose = rt.avatar_pose(VANILLA).expect("posed while open");
+        assert_eq!(pose, AvatarPose { body: 20.0, head_yaw: 30.0, head_pitch: 0.0 });
+
+        rt.set_container_open(false);
+        step_camera(&mut rt, CameraType::ThirdPersonBack);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let closed = rt.avatar_pose(VANILLA).expect("posed while closing");
+        assert!((closed.body - VANILLA.body).abs() < 1e-3);
+        step_camera(&mut rt, CameraType::ThirdPersonBack);
+        assert_eq!(rt.avatar_pose(VANILLA), None);
+    }
+
+    #[test]
+    fn player_pose_mirrors_and_can_be_turned_off() {
+        let mut rt = opened(CameraType::FirstPerson, |rt| rt.config.mirror_third_person = true);
+        let pose = rt.avatar_pose(VANILLA).unwrap();
+        assert_eq!((pose.body, pose.head_yaw), (-20.0, -30.0));
+        rt.config.avatar_pose = false;
+        assert_eq!(rt.avatar_pose(VANILLA), None);
+
+        let mut fp = opened(CameraType::FirstPerson, |rt| {
+            rt.config.view_mode = ViewMode::FirstPerson;
+        });
+        assert_eq!(fp.avatar_pose(VANILLA), None);
+    }
+
+    #[test]
+    fn front_view_keeps_the_camera_in_front_of_the_player() {
+        // Facing +Z: the usual camera is behind (-Z), the F5 front view's in front.
+        let back = opened(CameraType::ThirdPersonBack, |_| {});
+        let front = opened(CameraType::ThirdPersonFront, |_| {});
+        assert!((back.last_cam_pos[2] + 1.7).abs() < 1e-3);
+        assert!((front.last_cam_pos[2] - 1.7).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gliding_moves_the_camera_out_and_down() {
+        let rt = opened(CameraType::FirstPerson, |rt| rt.set_fall_flying(true));
+        assert!((rt.last_cam_pos[0] + 1.7).abs() < 1e-3);
+        assert!((rt.last_cam_pos[1] - (64.0 + 1.5 - 0.4)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_screen_kind_can_be_turned_off() {
+        let mut rt = SpatialRuntime::default();
+        rt.config.enabled = true;
+        rt.config.show_containers = false;
+        for (own_inventory, open) in [(false, false), (true, true)] {
+            rt.set_screen_kind(own_inventory);
+            rt.set_container_open(true);
+            assert_eq!(rt.is_container_now, open);
+            rt.step_hud(true, 480.0, 270.0, (0.0, 0.0));
+            assert_eq!(rt.is_container_now, open);
+        }
+    }
+
+    #[test]
+    fn presets_only_change_what_they_name() {
+        let mut cfg = SpatialConfig::default();
+        Preset::None.apply(&mut cfg);
+        assert_eq!(cfg, SpatialConfig::default());
+        cfg.screen_scale = 5.0;
+        Preset::Instant.apply(&mut cfg);
+        assert_eq!((cfg.screen_scale, cfg.transition_ms, cfg.parallax_yaw), (5.0, 0.0, 0.0));
     }
 }

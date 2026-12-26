@@ -9,9 +9,9 @@ pub struct GuiVert {
     pub pos: [f32; 2],
     pub uv: [f32; 2],
     pub color: u32,
-    pub cit_tint: u32,
     pub depth: f32,
     pub glint_uv: [f32; 2],
+    pub cit_tint: u32,
     pub text: u32,
 }
 
@@ -91,9 +91,9 @@ fn bilerp_vert(q: &[GuiVert; 4], u: f32, v: f32) -> GuiVert {
         pos: [lerp_f32(top_pos[0], bot_pos[0], v), lerp_f32(top_pos[1], bot_pos[1], v)],
         uv: [lerp_f32(top_uv[0], bot_uv[0], v), lerp_f32(top_uv[1], bot_uv[1], v)],
         color: lerp_color(top_col, bot_col, v),
-        cit_tint: q[0].cit_tint,
         depth: lerp_f32(lerp_f32(q[0].depth, q[1].depth, u), lerp_f32(q[3].depth, q[2].depth, u), v),
         glint_uv: [lerp_f32(top_guv[0], bot_guv[0], v), lerp_f32(top_guv[1], bot_guv[1], v)],
+        cit_tint: q[0].cit_tint,
         text: q[0].text,
     }
 }
@@ -111,8 +111,8 @@ fn project_shadow_vert(plane: &WorldPlane, mut v: GuiVert) -> GuiVert {
     if let Some((px, py)) = plane.project_shadow(v.pos[0], v.pos[1]) {
         v.pos = [px, py];
     }
-    // Preserve UV silhouette (so tabs/rounded corners match!) and tint black at ~40% alpha.
-    let alpha = ((v.color >> 24) & 0xFF) * 100 / 255;
+    // Preserve UV silhouette (so tabs/rounded corners match!) and tint black at the original's 120/255 alpha.
+    let alpha = ((v.color >> 24) & 0xFF) * 120 / 255;
     v.color = alpha << 24;
     v
 }
@@ -315,9 +315,9 @@ mod tests {
             pos: [px, py],
             uv: [u, v],
             color: u32::MAX,
-            cit_tint: u32::MAX,
             depth: 0.0,
             glint_uv: [0.0, 0.0],
+            cit_tint: u32::MAX,
             text: 0,
         };
         let v0 = v(x, y, 0.0, 0.0);
